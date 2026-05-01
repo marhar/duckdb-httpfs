@@ -4,11 +4,14 @@
 #include "duckdb/common/local_file_system.hpp"
 #include "duckdb/common/http_util.hpp"
 #include "duckdb/common/printer.hpp"
+#include "duckdb/common/string_util.hpp"
+#include "duckdb/common/complex_json.hpp"
 #include "duckdb/main/database.hpp"
 #include "duckdb/main/client_context.hpp"
 
 #include <cctype>
 #include <cstdio>
+#include <unordered_map>
 
 namespace duckdb {
 
@@ -283,9 +286,10 @@ void CreateS3SecretFunctions::RegisterCreateSecretFunction(ExtensionLoader &load
 //   - token empty + error empty: source not applicable (try next)
 //   - token empty + error non-empty: source attempted but failed (record and try next)
 //
-// JSON parsing here uses crude string extraction. Sufficient for the
-// well-formed output of gcloud and the Google token endpoint, but should be
-// replaced with yyjson before merging upstream.
+// JSON parsing uses StringUtil::ParseJSONMap (yyjson under the hood, exposed
+// via DuckDB core's public API). Each JSON document is parsed once and
+// flattened to a key→value map; field lookups are then validated for
+// presence and non-emptiness.
 //
 
 namespace {
@@ -295,21 +299,29 @@ struct AdcSourceResult {
 };
 } // namespace
 
-static string ExtractJsonString(const string &json, const string &key) {
-	string needle = "\"" + key + "\"";
-	auto pos = json.find(needle);
-	if (pos == string::npos) {
-		throw IOException("Field '%s' not found in JSON", key);
+// Parse a JSON object into a flat string→string map. Throws IOException with
+// human-readable context on parse failure.
+static unordered_map<string, string> ParseJsonObject(const string &json, const string &context) {
+	try {
+		auto parsed = StringUtil::ParseJSONMap(json);
+		return parsed->Flatten();
+	} catch (std::exception &e) {
+		throw IOException("Failed to parse JSON from %s: %s", context, e.what());
 	}
-	pos = json.find('"', pos + needle.size());
-	if (pos == string::npos) {
-		throw IOException("Malformed JSON near '%s'", key);
+}
+
+// Look up a required string field. Throws if missing or empty (silent empty
+// would let an unauthenticated request slip through).
+static string GetRequiredField(const unordered_map<string, string> &fields, const string &key,
+                               const string &context) {
+	auto it = fields.find(key);
+	if (it == fields.end()) {
+		throw IOException("Required field '%s' missing in %s", key, context);
 	}
-	auto end = json.find('"', pos + 1);
-	if (end == string::npos) {
-		throw IOException("Unterminated string for '%s'", key);
+	if (it->second.empty()) {
+		throw IOException("Required field '%s' is empty in %s", key, context);
 	}
-	return json.substr(pos + 1, end - pos - 1);
+	return it->second;
 }
 
 static string UrlEncode(const string &s) {
@@ -354,9 +366,10 @@ static AdcSourceResult TryFetchTokenFromGcloudUserCreds(ClientContext &context) 
 		Printer::PrintF("[GCS-ADC]   source 2 (gcloud): read %llu bytes from credentials file",
 		                (unsigned long long)file_size);
 
-		string client_id = ExtractJsonString(adc, "client_id");
-		string client_secret = ExtractJsonString(adc, "client_secret");
-		string refresh_token = ExtractJsonString(adc, "refresh_token");
+		auto adc_fields = ParseJsonObject(adc, "gcloud credentials file");
+		string client_id = GetRequiredField(adc_fields, "client_id", "gcloud credentials file");
+		string client_secret = GetRequiredField(adc_fields, "client_secret", "gcloud credentials file");
+		string refresh_token = GetRequiredField(adc_fields, "refresh_token", "gcloud credentials file");
 		Printer::PrintF(
 		    "[GCS-ADC]   source 2 (gcloud): parsed client_id (%llu chars), client_secret (%llu chars), "
 		    "refresh_token (%llu chars) — values not printed",
@@ -383,7 +396,8 @@ static AdcSourceResult TryFetchTokenFromGcloudUserCreds(ClientContext &context) 
 			                                  post_request.buffer_out);
 			return result;
 		}
-		result.token = ExtractJsonString(post_request.buffer_out, "access_token");
+		auto token_fields = ParseJsonObject(post_request.buffer_out, "Google token endpoint response");
+		result.token = GetRequiredField(token_fields, "access_token", "Google token endpoint response");
 		Printer::PrintF("[GCS-ADC]   source 2 (gcloud): extracted access_token (%llu chars) — value not printed",
 		                (unsigned long long)result.token.size());
 	} catch (std::exception &e) {
@@ -434,7 +448,8 @@ static AdcSourceResult TryFetchTokenFromMetadataServer(ClientContext &context) {
 			result.error = StringUtil::Format("metadata server returned status %d", (int)response->status);
 			return result;
 		}
-		result.token = ExtractJsonString(body, "access_token");
+		auto metadata_fields = ParseJsonObject(body, "GCE metadata server response");
+		result.token = GetRequiredField(metadata_fields, "access_token", "GCE metadata server response");
 		Printer::PrintF("[GCS-ADC]   source 4 (metadata): extracted access_token (%llu chars) — value not printed",
 		                (unsigned long long)result.token.size());
 	} catch (std::exception &e) {
