@@ -3,6 +3,7 @@
 #include "duckdb/main/extension/extension_loader.hpp"
 #include "duckdb/common/local_file_system.hpp"
 #include "duckdb/common/http_util.hpp"
+#include "duckdb/common/printer.hpp"
 #include "duckdb/main/database.hpp"
 #include "duckdb/main/client_context.hpp"
 
@@ -333,12 +334,15 @@ static AdcSourceResult TryFetchTokenFromGcloudUserCreds(ClientContext &context) 
 	AdcSourceResult result;
 	const char *home = std::getenv("HOME");
 	if (!home) {
+		Printer::PrintF("[GCS-ADC]   source 2 (gcloud): HOME env var not set, source not applicable");
 		return result; // not applicable
 	}
 	string adc_path = string(home) + "/.config/gcloud/application_default_credentials.json";
+	Printer::PrintF("[GCS-ADC]   source 2 (gcloud): checking %s", adc_path);
 
 	LocalFileSystem fs;
 	if (!fs.FileExists(adc_path)) {
+		Printer::PrintF("[GCS-ADC]   source 2 (gcloud): file not present, source not applicable");
 		return result; // not applicable — chain falls through silently
 	}
 
@@ -347,21 +351,32 @@ static AdcSourceResult TryFetchTokenFromGcloudUserCreds(ClientContext &context) 
 		auto file_size = fs.GetFileSize(*handle);
 		string adc(file_size, '\0');
 		fs.Read(*handle, (void *)adc.data(), file_size);
+		Printer::PrintF("[GCS-ADC]   source 2 (gcloud): read %llu bytes from credentials file",
+		                (unsigned long long)file_size);
 
 		string client_id = ExtractJsonString(adc, "client_id");
 		string client_secret = ExtractJsonString(adc, "client_secret");
 		string refresh_token = ExtractJsonString(adc, "refresh_token");
+		Printer::PrintF(
+		    "[GCS-ADC]   source 2 (gcloud): parsed client_id (%llu chars), client_secret (%llu chars), "
+		    "refresh_token (%llu chars) — values not printed",
+		    (unsigned long long)client_id.size(), (unsigned long long)client_secret.size(),
+		    (unsigned long long)refresh_token.size());
 
 		string body = "client_id=" + UrlEncode(client_id) + "&client_secret=" + UrlEncode(client_secret) +
 		              "&refresh_token=" + UrlEncode(refresh_token) + "&grant_type=refresh_token";
 
 		string url = "https://oauth2.googleapis.com/token";
+		Printer::PrintF("[GCS-ADC]   source 2 (gcloud): POST %s (form body %llu bytes)", url,
+		                (unsigned long long)body.size());
 		auto &http_util = HTTPUtil::Get(*context.db);
 		auto http_params = http_util.InitializeParameters(context, url);
 		HTTPHeaders headers;
 		headers["Content-Type"] = "application/x-www-form-urlencoded";
 		PostRequestInfo post_request(url, headers, *http_params, const_data_ptr_cast(body.data()), body.size());
 		auto response = http_util.Request(post_request);
+		Printer::PrintF("[GCS-ADC]   source 2 (gcloud): token endpoint responded status=%d body=%llu bytes",
+		                (int)response->status, (unsigned long long)post_request.buffer_out.size());
 
 		if (!response->Success()) {
 			result.error = StringUtil::Format("token endpoint returned status %d: %s", (int)response->status,
@@ -369,7 +384,10 @@ static AdcSourceResult TryFetchTokenFromGcloudUserCreds(ClientContext &context) 
 			return result;
 		}
 		result.token = ExtractJsonString(post_request.buffer_out, "access_token");
+		Printer::PrintF("[GCS-ADC]   source 2 (gcloud): extracted access_token (%llu chars) — value not printed",
+		                (unsigned long long)result.token.size());
 	} catch (std::exception &e) {
+		Printer::PrintF("[GCS-ADC]   source 2 (gcloud): caught exception: %s", e.what());
 		result.error = e.what();
 	}
 	return result;
@@ -382,6 +400,7 @@ static AdcSourceResult TryFetchTokenFromGcloudUserCreds(ClientContext &context) 
 static AdcSourceResult TryFetchTokenFromMetadataServer(ClientContext &context) {
 	AdcSourceResult result;
 	string url = "http://metadata.google.internal/computeMetadata/v1/instance/service-accounts/default/token";
+	Printer::PrintF("[GCS-ADC]   source 4 (metadata): GET %s (timeout=2s, Metadata-Flavor: Google)", url);
 
 	try {
 		auto &http_util = HTTPUtil::Get(*context.db);
@@ -399,43 +418,64 @@ static AdcSourceResult TryFetchTokenFromMetadataServer(ClientContext &context) {
 			    return true;
 		    });
 		auto response = http_util.Request(get_request);
+		Printer::PrintF("[GCS-ADC]   source 4 (metadata): responded status=%d body=%llu bytes",
+		                (int)response->status, (unsigned long long)body.size());
 
 		if (!response->Success()) {
 			// Network error / DNS failure / refused = not on GCE. Silently skip.
 			if (response->HasRequestError()) {
+				Printer::PrintF("[GCS-ADC]   source 4 (metadata): network error (likely not on GCE), skipping");
 				return result;
 			}
 			// HTTP-level error (e.g. 403, 500): we reached the server but were rejected.
 			// Surface as an error so users on GCE see what went wrong.
+			Printer::PrintF("[GCS-ADC]   source 4 (metadata): HTTP error %d (reached server but rejected)",
+			                (int)response->status);
 			result.error = StringUtil::Format("metadata server returned status %d", (int)response->status);
 			return result;
 		}
 		result.token = ExtractJsonString(body, "access_token");
+		Printer::PrintF("[GCS-ADC]   source 4 (metadata): extracted access_token (%llu chars) — value not printed",
+		                (unsigned long long)result.token.size());
 	} catch (std::exception &e) {
 		// Network/DNS exceptions = not on GCE. Silently skip.
+		Printer::PrintF("[GCS-ADC]   source 4 (metadata): caught exception (likely not on GCE), skipping: %s",
+		                e.what());
 	}
 	return result;
 }
 
 unique_ptr<BaseSecret> CreateS3SecretFunctions::CreateGCSSecretFromCredentialChain(ClientContext &context,
                                                                                    CreateSecretInput &input) {
+	Printer::PrintF("[GCS-ADC] CREATE SECRET (TYPE %s, PROVIDER %s) name='%s' input_options=%llu", input.type,
+	                input.provider, input.name, (unsigned long long)input.options.size());
+
 	auto scope = input.scope;
 	if (scope.empty()) {
 		scope.push_back("gcs://");
 		scope.push_back("gs://");
+		Printer::PrintF("[GCS-ADC]   no SCOPE provided; defaulting to ['gcs://', 'gs://']");
+	} else {
+		Printer::PrintF("[GCS-ADC]   using user-provided SCOPE (%llu entries)", (unsigned long long)scope.size());
 	}
 
 	string error_summary;
 	string token;
 
 	auto try_source = [&](const string &name, const std::function<AdcSourceResult()> &fn) -> bool {
+		Printer::PrintF("[GCS-ADC] trying source: %s", name);
 		auto result = fn();
 		if (!result.token.empty()) {
+			Printer::PrintF("[GCS-ADC]   → SUCCESS from %s (token %llu chars)", name,
+			                (unsigned long long)result.token.size());
 			token = std::move(result.token);
 			return true;
 		}
 		if (!result.error.empty()) {
+			Printer::PrintF("[GCS-ADC]   → FAILED from %s: %s", name, result.error);
 			error_summary += "  - " + name + ": " + result.error + "\n";
+		} else {
+			Printer::PrintF("[GCS-ADC]   → not applicable, falling through");
 		}
 		return false;
 	};
@@ -445,6 +485,7 @@ unique_ptr<BaseSecret> CreateS3SecretFunctions::CreateGCSSecretFromCredentialCha
 	}
 
 	if (token.empty()) {
+		Printer::PrintF("[GCS-ADC] no source produced a token; throwing IOException");
 		string detail = error_summary.empty() ? "  (no source was applicable)\n" : error_summary;
 		throw IOException(
 		    "Could not obtain a Google ADC access token for GCS. Tried the following sources:\n" + detail +
@@ -452,6 +493,8 @@ unique_ptr<BaseSecret> CreateS3SecretFunctions::CreateGCSSecretFromCredentialCha
 		    "or run on a GCE/GKE/Cloud Run instance with an attached service account.");
 	}
 
+	Printer::PrintF("[GCS-ADC] storing bearer_token in KeyValueSecret (%llu chars)",
+	                (unsigned long long)token.size());
 	auto secret = make_uniq<KeyValueSecret>(scope, input.type, input.provider, input.name);
 	secret->secret_map["bearer_token"] = token;
 
@@ -475,8 +518,12 @@ unique_ptr<BaseSecret> CreateS3SecretFunctions::CreateGCSSecretFromCredentialCha
 		refresh_fields.push_back({"_provider", Value("credential_chain")});
 	}
 	secret->secret_map["refresh_info"] = Value::STRUCT(refresh_fields);
+	Printer::PrintF("[GCS-ADC] set refresh=auto + refresh_info STRUCT (%llu fields) — 401 hook will refire this "
+	                "function on token expiry",
+	                (unsigned long long)refresh_fields.size());
 
 	secret->redact_keys = {"bearer_token"};
+	Printer::PrintF("[GCS-ADC] CREATE SECRET complete");
 	return std::move(secret);
 }
 

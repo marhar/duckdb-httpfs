@@ -1281,11 +1281,15 @@ string S3FileSystem::GetGCSAuthError(const S3AuthParams &s3_auth_params) {
 	if (s3_auth_params.oauth2_bearer_token.empty() && s3_auth_params.secret_access_key.empty() &&
 	    s3_auth_params.access_key_id.empty()) {
 		extra_text += "\n* No credentials provided.";
-		extra_text += "\n* For OAuth2: CREATE SECRET (TYPE GCS, bearer_token 'your-token')";
-		extra_text += "\n* For HMAC: CREATE SECRET (TYPE GCS, key_id 'key', secret 'secret')";
+		extra_text += "\n* For Google Application Default Credentials (recommended): "
+		              "CREATE SECRET (TYPE GCS, PROVIDER credential_chain);";
+		extra_text += "\n* For OAuth2 bearer token: CREATE SECRET (TYPE GCS, bearer_token 'your-token')";
+		extra_text += "\n* For HMAC interop keys: CREATE SECRET (TYPE GCS, key_id 'key', secret 'secret')";
 	} else if (!s3_auth_params.oauth2_bearer_token.empty()) {
 		extra_text += "\n* Bearer token was provided but authentication failed.";
 		extra_text += "\n* Ensure your OAuth2 token is valid and not expired.";
+		extra_text += "\n* If the token came from PROVIDER credential_chain, it may have expired — "
+		              "DROP SECRET + CREATE SECRET to fetch a fresh one.";
 	} else {
 		extra_text += "\n* HMAC credentials were provided but authentication failed.";
 		extra_text += "\n* Ensure your HMAC key_id and secret are correct.";
